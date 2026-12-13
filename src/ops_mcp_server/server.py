@@ -18,6 +18,13 @@ READ_ONLY_ANNOTATIONS = ToolAnnotations(
     openWorldHint=False,
 )
 
+SIDE_EFFECT_ANNOTATIONS = ToolAnnotations(
+    readOnlyHint=False,
+    destructiveHint=True,
+    idempotentHint=False,
+    openWorldHint=False,
+)
+
 
 def _error_result(exc: UpstreamServiceError) -> dict[str, Any]:
     return {
@@ -31,13 +38,25 @@ def _error_result(exc: UpstreamServiceError) -> dict[str, Any]:
     }
 
 
+def _require_approval_reference(approval_reference: str) -> str:
+    cleaned = approval_reference.strip()
+    if len(cleaned) < 3:
+        raise UpstreamServiceError(
+            service="ops-mcp-server",
+            status_code=403,
+            code="APPROVAL_REQUIRED",
+            message="Side-effect MCP tools require a valid human approval_reference.",
+        )
+    return cleaned
+
+
 def create_mcp_server(
     *,
     settings: Settings | None = None,
     service_desk: ServiceDeskClient | None = None,
     rag_assistant: RagAssistantClient | None = None,
 ) -> FastMCP:
-    """Build and configure the FastMCP server with read-only ops bridge tools."""
+    """Build and configure the FastMCP server with read-only and approval-gated bridge tools."""
     cfg = settings or get_settings()
     sd_client = service_desk or ServiceDeskClient(
         service_name="service-desk",
@@ -58,7 +77,8 @@ def create_mcp_server(
         name="ops-mcp-server",
         instructions=(
             "Operations MCP server bridging service-desk and rag-knowledge-assistant. "
-            "Read-only tools are safe for context gathering."
+            "Read-only tools are safe for context gathering; side-effect tools require "
+            "explicit human approval_reference."
         ),
         host=cfg.mcp_host,
         port=cfg.mcp_port,
@@ -130,6 +150,46 @@ def create_mcp_server(
         except UpstreamServiceError as exc:
             return _error_result(exc)
         return {"ok": True, **result}
+
+    @mcp.tool(annotations=SIDE_EFFECT_ANNOTATIONS)
+    async def post_service_desk_reply(
+        request_id: str,
+        body: str,
+        approval_reference: str,
+        is_internal: bool = False,
+    ) -> dict[str, Any]:
+        """Post a comment on a service-desk ticket (requires human approval_reference)."""
+        try:
+            approved_ref = _require_approval_reference(approval_reference)
+            comment = await sd_client.post_comment(
+                request_id=request_id,
+                body=body,
+                is_internal=is_internal,
+            )
+        except UpstreamServiceError as exc:
+            return _error_result(exc)
+        return {"ok": True, "approval_reference": approved_ref, "comment": comment}
+
+    @mcp.tool(annotations=SIDE_EFFECT_ANNOTATIONS)
+    async def update_service_desk_request(
+        request_id: str,
+        approval_reference: str,
+        status: str | None = None,
+        priority: str | None = None,
+        category: str | None = None,
+    ) -> dict[str, Any]:
+        """Update status, priority, or category on a ticket (requires human approval_reference)."""
+        try:
+            approved_ref = _require_approval_reference(approval_reference)
+            updated = await sd_client.update_request(
+                request_id=request_id,
+                status=status,
+                priority=priority,
+                category=category,
+            )
+        except UpstreamServiceError as exc:
+            return _error_result(exc)
+        return {"ok": True, "approval_reference": approved_ref, "request": updated}
 
     return mcp
 

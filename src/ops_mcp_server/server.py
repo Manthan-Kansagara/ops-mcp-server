@@ -114,6 +114,23 @@ def create_mcp_server(
             return _error_result(exc)
         return {"ok": True, "request": ticket}
 
+    @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+    async def search_knowledge_base(
+        query: str,
+        top_k: int = 5,
+        include_answer: bool = True,
+    ) -> dict[str, Any]:
+        """Search shared knowledge-base runbooks and return grounded answer + verified citations."""
+        try:
+            result = await rag_client.search_knowledge_base(
+                query=query,
+                top_k=top_k,
+                include_answer=include_answer,
+            )
+        except UpstreamServiceError as exc:
+            return _error_result(exc)
+        return {"ok": True, **result}
+
     return mcp
 
 

@@ -187,7 +187,12 @@ async def test_mcp_tools_list_and_read_only_execution() -> None:
     try:
         tools = await mcp.list_tools()
         names = {t.name for t in tools}
-        assert names == {"ping_services", "list_service_requests", "get_service_request"}
+        assert names == {
+            "ping_services",
+            "list_service_requests",
+            "get_service_request",
+            "search_knowledge_base",
+        }
         for tool in tools:
             assert tool.annotations is not None
             assert tool.annotations.readOnlyHint is True
@@ -216,6 +221,105 @@ async def test_mcp_tools_list_and_read_only_execution() -> None:
         )
         assert bad_id["ok"] is False
         assert bad_id["error"]["code"] == "INVALID_UUID"
+    finally:
+        await sd.aclose()
+        await rag.aclose()
+
+
+@pytest.mark.asyncio
+async def test_search_knowledge_base_grounded_abstained_and_error_cases() -> None:
+    captured_requests: list[dict[str, Any]] = []
+
+    def rag_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/auth/login":
+            return httpx.Response(200, json={"access_token": "rag-tok"})
+        if request.url.path == "/api/v1/knowledge/search":
+            body = json.loads(request.content.decode("utf-8"))
+            captured_requests.append(body)
+            if "unknown" in body["query"]:
+                return httpx.Response(
+                    200,
+                    json={
+                        "query": body["query"],
+                        "abstained": True,
+                        "answer": "I could not find an answer.",
+                        "citations": [],
+                        "latency_ms": 12,
+                    },
+                )
+            if "down" in body["query"]:
+                return httpx.Response(
+                    503,
+                    json={"error": {"code": "AI_UNAVAILABLE", "message": "Embedder sleeping."}},
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "query": body["query"],
+                    "abstained": False,
+                    "answer": "Credits above $100 require admin approval [1].",
+                    "citations": [
+                        {
+                            "index": 1,
+                            "chunk_id": "chk-1",
+                            "document_id": "doc-1",
+                            "document_title": "Credit Policy",
+                            "page_number": 1,
+                            "snippet": "Credits above $100 require admin approval.",
+                            "score": 0.91,
+                        }
+                    ],
+                    "latency_ms": 48,
+                },
+            )
+        return httpx.Response(404)
+
+    sd = ServiceDeskClient(
+        service_name="service-desk",
+        base_url="https://sd.example.test",
+        email="bot@example.com",
+        password="pass",
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"status": "ok"})),
+    )
+    rag = RagAssistantClient(
+        service_name="rag-knowledge-assistant",
+        base_url="https://rag.example.test",
+        email="bot@example.com",
+        password="pass",
+        transport=httpx.MockTransport(rag_handler),
+    )
+    mcp = create_mcp_server(settings=Settings(), service_desk=sd, rag_assistant=rag)
+
+    try:
+        hit = _extract_json_result(
+            await mcp.call_tool(
+                "search_knowledge_base",
+                {"query": "What is the credit limit?", "top_k": 99, "include_answer": True},
+            )
+        )
+        assert hit["ok"] is True
+        assert hit["abstained"] is False
+        assert hit["citations"][0]["document_title"] == "Credit Policy"
+        assert captured_requests[0]["top_k"] == 10
+
+        abstain = _extract_json_result(
+            await mcp.call_tool("search_knowledge_base", {"query": "unknown internal policy"})
+        )
+        assert abstain["ok"] is True
+        assert abstain["abstained"] is True
+        assert abstain["citations"] == []
+
+        short_err = _extract_json_result(
+            await mcp.call_tool("search_knowledge_base", {"query": "hi"})
+        )
+        assert short_err["ok"] is False
+        assert short_err["error"]["code"] == "INVALID_QUERY"
+
+        down_err = _extract_json_result(
+            await mcp.call_tool("search_knowledge_base", {"query": "service down check"})
+        )
+        assert down_err["ok"] is False
+        assert down_err["error"]["code"] == "AI_UNAVAILABLE"
     finally:
         await sd.aclose()
         await rag.aclose()

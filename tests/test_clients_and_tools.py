@@ -186,17 +186,28 @@ async def test_mcp_tools_list_and_read_only_execution() -> None:
 
     try:
         tools = await mcp.list_tools()
-        names = {t.name for t in tools}
-        assert names == {
+        by_name = {t.name: t for t in tools}
+        read_tools = {
             "ping_services",
             "list_service_requests",
             "get_service_request",
             "search_knowledge_base",
         }
-        for tool in tools:
-            assert tool.annotations is not None
-            assert tool.annotations.readOnlyHint is True
-            assert tool.annotations.destructiveHint is False
+        side_effect_tools = {
+            "post_service_desk_reply",
+            "update_service_desk_request",
+        }
+        assert set(by_name.keys()) == read_tools | side_effect_tools
+        for name in read_tools:
+            ann = by_name[name].annotations
+            assert ann is not None
+            assert ann.readOnlyHint is True
+            assert ann.destructiveHint is False
+        for name in side_effect_tools:
+            ann = by_name[name].annotations
+            assert ann is not None
+            assert ann.readOnlyHint is False
+            assert ann.destructiveHint is True
 
         ping = _extract_json_result(await mcp.call_tool("ping_services", {}))
         assert ping["services"]["service_desk"]["ok"] is True
@@ -320,6 +331,165 @@ async def test_search_knowledge_base_grounded_abstained_and_error_cases() -> Non
         )
         assert down_err["ok"] is False
         assert down_err["error"]["code"] == "AI_UNAVAILABLE"
+    finally:
+        await sd.aclose()
+        await rag.aclose()
+
+
+@pytest.mark.asyncio
+async def test_side_effect_tools_require_approval_validate_inputs_and_succeed() -> None:
+    ticket_id = "11111111-2222-3333-4444-555555555555"
+    write_requests: list[tuple[str, str, dict[str, Any]]] = []
+
+    def sd_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/auth/login":
+            return httpx.Response(200, json={"access_token": "sd-tok"})
+        if (
+            request.url.path == f"/api/v1/requests/{ticket_id}/comments"
+            and request.method == "POST"
+        ):
+            body = json.loads(request.content.decode("utf-8"))
+            write_requests.append(("POST", request.url.path, body))
+            return httpx.Response(
+                201,
+                json={
+                    "id": "comment-1",
+                    "request_id": ticket_id,
+                    "body": body["body"],
+                    "is_internal": body["is_internal"],
+                    "created_at": "2026-12-13T11:00:00Z",
+                },
+            )
+        if request.url.path == f"/api/v1/requests/{ticket_id}" and request.method == "PATCH":
+            body = json.loads(request.content.decode("utf-8"))
+            write_requests.append(("PATCH", request.url.path, body))
+            return httpx.Response(
+                200,
+                json={
+                    "id": ticket_id,
+                    "title": "VPN access broken",
+                    "status": body.get("status", "in_progress"),
+                    "priority": body.get("priority", "high"),
+                    "category": body.get("category", "network"),
+                    "updated_at": "2026-12-13T11:01:00Z",
+                },
+            )
+        return httpx.Response(404)
+
+    sd = ServiceDeskClient(
+        service_name="service-desk",
+        base_url="https://sd.example.test",
+        email="bot@example.com",
+        password="pass",
+        transport=httpx.MockTransport(sd_handler),
+    )
+    rag = RagAssistantClient(
+        service_name="rag-knowledge-assistant",
+        base_url="https://rag.example.test",
+        email="bot@example.com",
+        password="pass",
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"status": "ok"})),
+    )
+    mcp = create_mcp_server(settings=Settings(), service_desk=sd, rag_assistant=rag)
+
+    try:
+        # Unapproved calls (blank approval_reference) must be rejected with zero HTTP calls.
+        denied_reply = _extract_json_result(
+            await mcp.call_tool(
+                "post_service_desk_reply",
+                {
+                    "request_id": ticket_id,
+                    "body": "Trying without approval",
+                    "approval_reference": "  ",
+                },
+            )
+        )
+        assert denied_reply["ok"] is False
+        assert denied_reply["error"]["code"] == "APPROVAL_REQUIRED"
+
+        denied_update = _extract_json_result(
+            await mcp.call_tool(
+                "update_service_desk_request",
+                {
+                    "request_id": ticket_id,
+                    "approval_reference": "",
+                    "status": "resolved",
+                },
+            )
+        )
+        assert denied_update["ok"] is False
+        assert denied_update["error"]["code"] == "APPROVAL_REQUIRED"
+        assert write_requests == []
+
+        # Validation failures must also stop before sending HTTP writes.
+        bad_enum = _extract_json_result(
+            await mcp.call_tool(
+                "update_service_desk_request",
+                {
+                    "request_id": ticket_id,
+                    "approval_reference": "exec-key-123",
+                    "status": "unknown_state",
+                },
+            )
+        )
+        assert bad_enum["ok"] is False
+        assert bad_enum["error"]["code"] == "INVALID_FIELD_VALUE"
+
+        empty_update = _extract_json_result(
+            await mcp.call_tool(
+                "update_service_desk_request",
+                {
+                    "request_id": ticket_id,
+                    "approval_reference": "exec-key-123",
+                },
+            )
+        )
+        assert empty_update["ok"] is False
+        assert empty_update["error"]["code"] == "EMPTY_UPDATE"
+
+        blank_body = _extract_json_result(
+            await mcp.call_tool(
+                "post_service_desk_reply",
+                {
+                    "request_id": ticket_id,
+                    "body": "   ",
+                    "approval_reference": "exec-key-123",
+                },
+            )
+        )
+        assert blank_body["ok"] is False
+        assert blank_body["error"]["code"] == "INVALID_COMMENT_BODY"
+        assert write_requests == []
+
+        # Approved writes succeed cleanly.
+        ok_reply = _extract_json_result(
+            await mcp.call_tool(
+                "post_service_desk_reply",
+                {
+                    "request_id": ticket_id,
+                    "body": "Please reset your VPN profile per runbook KB-02.",
+                    "approval_reference": "exec-key-123",
+                },
+            )
+        )
+        assert ok_reply["ok"] is True
+        assert ok_reply["approval_reference"] == "exec-key-123"
+        assert ok_reply["comment"]["is_internal"] is False
+
+        ok_update = _extract_json_result(
+            await mcp.call_tool(
+                "update_service_desk_request",
+                {
+                    "request_id": ticket_id,
+                    "approval_reference": "exec-key-124",
+                    "status": "resolved",
+                    "priority": "medium",
+                },
+            )
+        )
+        assert ok_update["ok"] is True
+        assert ok_update["request"]["status"] == "resolved"
+        assert len(write_requests) == 2
     finally:
         await sd.aclose()
         await rag.aclose()
